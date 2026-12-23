@@ -98,7 +98,7 @@ pub fn run(options: Options) -> Result<()> {
     }
 
     // 2. Folders.
-    let mut config = Config::load().unwrap_or_default();
+    let mut config = Config::load()?;
     let folders: Vec<PathBuf> = if !options.folders.is_empty() {
         options
             .folders

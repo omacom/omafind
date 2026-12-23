@@ -479,7 +479,7 @@ fn index(
     );
     // The folders are remembered in the config, which the daemon reads too (not for a test index elsewhere).
     if !roots.is_empty() && *index_path == omafind_core::paths::index_path() {
-        let mut config = omafind_core::config::Config::load().unwrap_or_default();
+        let mut config = omafind_core::config::Config::load()?;
         config.set_folders(
             &roots
                 .iter()

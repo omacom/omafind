@@ -76,6 +76,15 @@ impl Config {
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
+    /// Makes a change on top of what the file says now, since it is edited by hand too, and saves it. A file that can't
+    /// be read or parsed is an error and stays as it is.
+    pub fn change(change: impl FnOnce(&mut Self)) -> Result<Self> {
+        let mut config = Self::load()?;
+        change(&mut config);
+        config.save()?;
+        Ok(config)
+    }
+
     pub fn save(&self) -> Result<()> {
         let path = path();
         if let Some(parent) = path.parent() {
@@ -147,5 +156,25 @@ mod tests {
         let text = toml::to_string_pretty(&config).unwrap();
         let again: Config = toml::from_str(&text).unwrap();
         assert_eq!(again, config);
+    }
+
+    #[test]
+    fn a_change_keeps_what_was_set_by_hand() {
+        let dir = tempfile::tempdir().unwrap();
+        // The only test here that reads the variable.
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path()) };
+        let set = |c: &mut Config| c.set_folders(&["/a".into()], &[]);
+
+        // None yet: the defaults, with the change.
+        assert_eq!(Config::change(set).unwrap().index.folders, ["/a"]);
+
+        std::fs::write(path(), "[index]\nexclude = [\"~/Private\"]\n").unwrap();
+        Config::change(set).unwrap();
+        assert_eq!(Config::load().unwrap().index.exclude, ["~/Private"]);
+
+        let typo = "[index]\nexclude = [\"~/Private\"\n";
+        std::fs::write(path(), typo).unwrap();
+        assert!(Config::change(set).is_err());
+        assert_eq!(std::fs::read_to_string(path()).unwrap(), typo);
     }
 }

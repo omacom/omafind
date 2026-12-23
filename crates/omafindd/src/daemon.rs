@@ -181,6 +181,18 @@ struct Coordinator {
     last_status: Instant,
 }
 
+/// Changes the config in the file, which may have been edited since the daemon read it, and takes the result. When the
+/// file can't be changed, the change still holds until the daemon stops.
+fn change_config(config: &mut Config, change: impl Fn(&mut Config)) {
+    match Config::change(&change) {
+        Ok(changed) => *config = changed,
+        Err(error) => {
+            crate::log!("can't save config: {error:#}");
+            change(config);
+        }
+    }
+}
+
 pub fn main() -> Result<()> {
     let config = Config::load()?;
     let index_path = std::env::var_os("OMAFIND_INDEX")
@@ -333,10 +345,7 @@ impl Coordinator {
                 Msg::SetPower(power) => {
                     {
                         let mut state = self.shared.state.lock().unwrap();
-                        state.config.power = power;
-                        if let Err(error) = state.config.save() {
-                            crate::log!("can't save config: {error:#}");
-                        }
+                        change_config(&mut state.config, |c| c.power = power.clone());
                     }
                     self.apply_gate();
                     self.send_status()?;
@@ -429,21 +438,16 @@ impl Coordinator {
         roots.extend(code.into_iter().map(|path| Root { path, code: true }));
         {
             let mut state = self.shared.state.lock().unwrap();
-            state.config.set_folders(
-                &roots
+            let paths = |code: bool| -> Vec<PathBuf> {
+                roots
                     .iter()
-                    .filter(|r| !r.code)
+                    .filter(|r| r.code == code)
                     .map(|r| r.path.clone())
-                    .collect::<Vec<_>>(),
-                &roots
-                    .iter()
-                    .filter(|r| r.code)
-                    .map(|r| r.path.clone())
-                    .collect::<Vec<_>>(),
-            );
-            if let Err(error) = state.config.save() {
-                crate::log!("can't save config: {error:#}");
-            }
+                    .collect()
+            };
+            change_config(&mut state.config, |c| {
+                c.set_folders(&paths(false), &paths(true));
+            });
             // Roots that went away take their files with them.
             for store in [&self.store, &self.code_store] {
                 for (path, _) in store.roots()? {
