@@ -689,19 +689,14 @@ impl Store {
         root: &Path,
         keep: &std::collections::HashSet<PathBuf>,
     ) -> Result<usize> {
-        let prefix = format!("{}/", root.to_string_lossy().trim_end_matches('/'));
+        let folder = root.to_string_lossy();
+        let folder = folder.trim_end_matches('/');
+        // Not LIKE, which takes `Music` and `music` for the same folder. '0' is the character after '/'.
         let mut stmt = self
             .conn
-            .prepare("SELECT id, path FROM files WHERE path LIKE ?1 ESCAPE '\\'")?;
-        let like = format!(
-            "{}%",
-            prefix
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
+            .prepare("SELECT id, path FROM files WHERE path > ?1 || '/' AND path < ?1 || '0'")?;
         let gone: Vec<i64> = stmt
-            .query_map([like], |r| {
+            .query_map([folder], |r| {
                 Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?)))
             })?
             .filter_map(|r| r.ok())
@@ -1368,6 +1363,32 @@ mod tests {
         let keep = [PathBuf::from("/r/a.jpg")].into_iter().collect();
         assert_eq!(store.remove_missing(Path::new("/r"), &keep)?, 1);
         assert_eq!(store.stats()?.files, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_folder_itself_loses_its_files() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let kept = [
+            "/r/Music/a.mp3",
+            "/r/music.txt",
+            "/r/music0/a.mp3",
+            "/r/music 2/a.mp3",
+            "/r/m_sic/a.mp3",
+        ];
+        for path in ["/r/music/a.mp3", "/r/music/deep/æ.mp3"]
+            .iter()
+            .chain(&kept)
+        {
+            store.see_file(Path::new(path), 1, 1, FileKind::Audio)?;
+        }
+        let none = std::collections::HashSet::new();
+        assert_eq!(store.remove_missing(Path::new("/r/m%"), &none)?, 0);
+        assert_eq!(store.remove_missing(Path::new("/r/music/"), &none)?, 2);
+        for path in kept {
+            assert!(store.file_by_path(Path::new(path))?.is_some(), "{path}");
+        }
+        assert_eq!(store.remove_missing(Path::new("/"), &none)?, kept.len());
         Ok(())
     }
 }
