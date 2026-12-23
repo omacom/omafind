@@ -12,7 +12,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use omafind_client::{Event, Root, Status};
 use omafind_core::config::Config;
-use omafind_index::crawler::crawl;
+use omafind_index::crawler::{crawl, crawl_folder, in_code_project};
 use omafind_store::Store;
 
 use crate::power::PowerState;
@@ -550,6 +550,10 @@ impl Coordinator {
             let Some(root) = roots.iter().find(|r| path.starts_with(&r.path)) else {
                 continue;
             };
+            let root = &omafind_index::Root {
+                path: root.path.clone(),
+                code: root.code,
+            };
             let store = if root.code {
                 &self.code_store
             } else {
@@ -557,27 +561,21 @@ impl Coordinator {
             };
             if path.is_dir() {
                 // A new or renamed folder: its contents in one go.
-                let (candidates, _) = crawl(&omafind_index::Root {
-                    path: path.clone(),
-                    code: root.code,
-                });
                 let mut keep = HashSet::new();
-                for c in &candidates {
+                for c in crawl_folder(root, &path)
+                    .into_iter()
+                    .filter(|c| !omafind_core::config::is_excluded(&c.path, &excludes))
+                {
                     store.see_file(&c.path, c.mtime, c.size as i64, c.kind)?;
-                    keep.insert(c.path.clone());
+                    keep.insert(c.path);
                 }
                 store.remove_missing(&path, &keep)?;
-                touched += candidates.len();
+                touched += keep.len();
                 continue;
             }
             match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
-                    let inside_code = !root.code
-                        && path.parent().is_some_and(|p| {
-                            p.ancestors()
-                                .take_while(|a| a.starts_with(&root.path))
-                                .any(omafind_index::rules::is_code_project)
-                        });
+                    let inside_code = path.parent().is_some_and(|p| in_code_project(root, p));
                     let kind = if root.code {
                         omafind_extract::code::is_code(&path)
                             .then_some(omafind_core::FileKind::Code)

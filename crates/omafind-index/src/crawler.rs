@@ -48,8 +48,45 @@ pub fn crawl(root: &Root) -> (Vec<Candidate>, Skipped) {
     (out, skipped)
 }
 
+/// What `crawl` lists of `root` in `folder`, somewhere below it: for a folder that is new or got another name.
+pub fn crawl_folder(root: &Root, folder: &Path) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    // The walk leaves out folders it comes across, not the one it starts in.
+    if !below(root, folder).any(|dir| is_left_out(dir) || is_huge(dir)) {
+        walk_from(root, folder, |c| {
+            out.push(c);
+            true
+        });
+    }
+    out
+}
+
+/// `folder` and the folders above it, up to but not including `root`: that one was chosen, so no rule leaves it out.
+fn below<'a>(root: &'a Root, folder: &'a Path) -> impl Iterator<Item = &'a Path> {
+    folder.ancestors().take_while(|dir| *dir != root.path)
+}
+
+/// Whether `folder`, below `root`, is a code project or inside one, so that it only gives up screenshots.
+pub fn in_code_project(root: &Root, folder: &Path) -> bool {
+    !root.code && below(root, folder).any(rules::is_code_project)
+}
+
+fn is_left_out(dir: &Path) -> bool {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    rules::skip_dir(&name) || rules::is_system_tree(dir)
+}
+
+fn is_huge(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .is_ok_and(|dir| dir.take(rules::MAX_DIR_ENTRIES + 1).count() > rules::MAX_DIR_ENTRIES)
+}
+
 /// Walks `root`, handing each candidate to `each` until it returns false. Returns what was skipped.
-pub fn walk(root: &Root, mut each: impl FnMut(Candidate) -> bool) -> Skipped {
+pub fn walk(root: &Root, each: impl FnMut(Candidate) -> bool) -> Skipped {
+    walk_from(root, &root.path, each)
+}
+
+fn walk_from(root: &Root, folder: &Path, mut each: impl FnMut(Candidate) -> bool) -> Skipped {
     let mut skipped = Skipped::default();
     let huge: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
     let huge_in_filter = huge.clone();
@@ -58,11 +95,11 @@ pub fn walk(root: &Root, mut each: impl FnMut(Candidate) -> bool) -> Skipped {
     let mut code_dirs = 0usize;
     let root_is_code = root.code;
     // (depth, inside a code project) for the directories on the current path.
-    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+    let mut stack: Vec<(usize, bool)> = vec![(0, in_code_project(root, folder))];
 
     // `.gitignore` rules apply only inside git repositories: a dotfiles repo in $HOME with a `*` ignore file
     // must not hide the whole home directory.
-    let walker = WalkBuilder::new(&root.path)
+    let walker = WalkBuilder::new(folder)
         .hidden(true)
         .git_ignore(true)
         .git_global(false)
@@ -74,14 +111,11 @@ pub fn walk(root: &Root, mut each: impl FnMut(Candidate) -> bool) -> Skipped {
             if !entry.file_type().is_some_and(|t| t.is_dir()) || entry.depth() == 0 {
                 return true;
             }
-            let name = entry.file_name().to_string_lossy();
-            if rules::skip_dir(&name) || rules::is_system_tree(entry.path()) {
+            if is_left_out(entry.path()) {
                 ignored_in_filter.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            if let Ok(dir) = std::fs::read_dir(entry.path())
-                && dir.take(rules::MAX_DIR_ENTRIES + 1).count() > rules::MAX_DIR_ENTRIES
-            {
+            if is_huge(entry.path()) {
                 huge_in_filter
                     .lock()
                     .unwrap()
@@ -215,5 +249,48 @@ mod tests {
         assert_eq!(skipped.secrets, 1);
         assert_eq!(skipped.by_size, 1);
         assert_eq!(skipped.code_project_dirs, 1);
+    }
+
+    #[test]
+    fn a_folder_is_crawled_like_the_rest_of_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        for folder in [
+            "proj/new",
+            "plain/repo/docs",
+            "image/usr",
+            "image/bin",
+            ".hidden/x",
+        ] {
+            std::fs::create_dir_all(p.join(folder)).unwrap();
+            std::fs::write(p.join(folder).join("a.md"), "text").unwrap();
+        }
+        // The root was chosen, so a marker in it doesn't make it a project.
+        for project in ["", "proj", "plain/repo"] {
+            std::fs::write(p.join(project).join("Makefile"), "").unwrap();
+        }
+        std::fs::write(p.join("plain/b.md"), "text").unwrap();
+        std::fs::write(p.join("proj/new/Screenshot-1.png"), vec![0u8; 20_000]).unwrap();
+
+        let mut root = Root {
+            path: p.to_path_buf(),
+            code: false,
+        };
+        let names = |root: &Root, folder: &str| -> Vec<String> {
+            let mut names: Vec<String> = crawl_folder(root, &p.join(folder))
+                .iter()
+                .map(|c| c.path.strip_prefix(p).unwrap().display().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&root, "plain"), ["plain/b.md"]);
+        assert_eq!(names(&root, "proj/new"), ["proj/new/Screenshot-1.png"]);
+        for folder in ["plain/repo", "image", "image/usr", ".hidden/x"] {
+            assert!(names(&root, folder).is_empty(), "{folder}");
+        }
+        assert!(!in_code_project(&root, p));
+        root.code = true;
+        assert!(!in_code_project(&root, &p.join("proj/new")));
     }
 }
