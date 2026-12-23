@@ -189,7 +189,7 @@ pub fn run(options: Options) -> Result<()> {
     let have = hypr::installed();
     let shortcut = if have.binding {
         cliclack::log::success(
-            "SUPER + CTRL + G opens Omafind (already in ~/.config/hypr/omafind.lua)",
+            "The shortcut to open Omafind is already in ~/.config/hypr/omafind.lua",
         )?;
         true
     } else {
@@ -210,7 +210,7 @@ pub fn run(options: Options) -> Result<()> {
         cliclack::log::success("omafind-app started")?;
     }
     cliclack::outro(if shortcut {
-        "Done. SUPER + CTRL + G searches; `omafind status` and `omafind doctor` say how it's going."
+        "Done. The shortcut searches; `omafind status` and `omafind doctor` say how it's going."
     } else {
         "Done. `omafind toggle` (or the app launcher) searches; `omafind status` and `omafind doctor` say how it's going."
     })?;
