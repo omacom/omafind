@@ -68,8 +68,10 @@ pub fn complete(
         return None;
     }
     let start = text[..cursor]
-        .rfind(char::is_whitespace)
-        .map_or(0, |i| i + 1);
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(i, c)| i + c.len_utf8());
     let word = &text[start..cursor];
     if word.is_empty() || taken.iter().any(|r| r.start < cursor && start < r.end) {
         return None;
@@ -310,5 +312,13 @@ mod tests {
         assert!(complete(text, text.len(), &chip(0..9), &[], today()).is_some());
         assert!(complete("type:pdf", 8, &chip(0..8), &[], today()).is_none());
         assert!(complete("after", 2, &[], &[], today()).is_none());
+    }
+
+    #[test]
+    fn multibyte_whitespace_before_word_does_not_panic() {
+        let text = "invoice\u{00a0}af";
+        let c = at_end(text).unwrap();
+        assert_eq!(c.range, "invoice\u{00a0}".len()..text.len());
+        assert_eq!(texts(&c)[0], "after:2026");
     }
 }
