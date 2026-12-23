@@ -86,26 +86,79 @@ fn is_required(hyprland_lua: &[u8]) -> bool {
         .any(|l| l.trim() == REQUIRE_LINE || l.trim() == "require(\"hypr.omafind\")")
 }
 
-fn code_lines(text: &str) -> impl Iterator<Item = &str> {
-    text.lines().filter(|l| !l.trim_start().starts_with("--"))
+/// The length of the `[[…]]` or `[=[…]=]` that `text` starts with, up to the end when it isn't closed.
+fn long_bracket(text: &str) -> Option<usize> {
+    let level = text
+        .strip_prefix('[')?
+        .bytes()
+        .take_while(|b| *b == b'=')
+        .count();
+    let open = level + 2;
+    if text.as_bytes().get(level + 1) != Some(&b'[') {
+        return None;
+    }
+    let close = format!("]{}]", "=".repeat(level));
+    Some(
+        text[open..]
+            .find(&close)
+            .map_or(text.len(), |at| open + at + close.len()),
+    )
 }
 
-/// Whether `text` has a rule for the window that sets what `rule` sets, to whatever value.
-fn has_rule(text: &str, rule: &str) -> bool {
+/// The Lua statements in `text` without its comments. A call spread over several lines is one statement.
+fn statements(text: &str) -> Vec<String> {
+    let (mut all, mut current, mut depth) = (Vec::new(), String::new(), 0usize);
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let mut len = c.len_utf8();
+        if let Some(comment) = rest.strip_prefix("--") {
+            len = 2 + long_bracket(comment)
+                .unwrap_or_else(|| comment.find('\n').unwrap_or(comment.len()));
+            rest = &rest[len..];
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                let mut escaped = false;
+                len = rest[1..]
+                    .find(|n| {
+                        let ends = !escaped && (n == c || n == '\n');
+                        escaped = !escaped && n == '\\';
+                        ends
+                    })
+                    .map_or(rest.len(), |at| at + 2);
+            }
+            '[' => len = long_bracket(rest).unwrap_or(len),
+            '(' | '{' => depth += 1,
+            ')' | '}' => depth = depth.saturating_sub(1),
+            '\n' if depth == 0 => all.push(std::mem::take(&mut current)),
+            _ => {}
+        }
+        current.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    all.push(current);
+    all
+}
+
+/// Whether `code` has a rule for the window that sets what `rule` sets, to whatever value.
+fn has_rule(code: &[String], rule: &str) -> bool {
     let sets = rule
         .rsplit_once("{ ")
         .and_then(|(_, r)| r.split_once(" ="))
         .map_or(rule, |(name, _)| name);
-    code_lines(text).any(|l| l.contains("^omafind$") && l.contains(sets))
+    code.iter()
+        .any(|s| s.contains("^omafind$") && s.contains(sets))
 }
 
-/// Which parts `text` has, by what they do rather than word for word: the user may have picked another key or size.
-fn parts_in(text: &str) -> Parts {
+/// Which parts `code` has, by what they do rather than word for word: the user may have picked another key or size.
+fn parts_in(code: &[String]) -> Parts {
     Parts {
-        binding: code_lines(text).any(|l| l.contains("omafind toggle")),
-        rules: RULES.lines().all(|rule| has_rule(text, rule)),
-        autostart: code_lines(text)
-            .any(|l| l.contains("launch_on_start") && l.contains("omafind-app")),
+        binding: code.iter().any(|s| s.contains("omafind toggle")),
+        rules: RULES.lines().all(|rule| has_rule(code, rule)),
+        autostart: code
+            .iter()
+            .any(|s| s.contains("launch_on_start") && s.contains("omafind-app")),
     }
 }
 
@@ -118,9 +171,9 @@ fn installed_in(dir: &Path) -> Parts {
     if !read(&dir.join(HYPRLAND)).is_ok_and(|t| is_required(&t)) {
         return Parts::default();
     }
-    parts_in(&String::from_utf8_lossy(
+    parts_in(&statements(&String::from_utf8_lossy(
         &read(&dir.join(FILE)).unwrap_or_default(),
-    ))
+    )))
 }
 
 /// Adds the parts wanted that `omafind.lua` doesn't have yet and makes sure it is required.
@@ -132,7 +185,7 @@ fn install_in(dir: &Path, wanted: Parts) -> Result<bool> {
     let (ours, main) = (dir.join(FILE), dir.join(HYPRLAND));
     let (existing, hyprland) = (read(&ours)?, read(&main)?);
     remove_legacy_lines(dir)?;
-    let current = String::from_utf8_lossy(&existing);
+    let current = statements(&String::from_utf8_lossy(&existing));
     let have = parts_in(&current);
     let mut text = String::new();
     if wanted.binding && !have.binding {
@@ -273,5 +326,46 @@ mod tests {
         let text = std::fs::read_to_string(&ours).unwrap();
         assert!(text.starts_with(&without) && text.contains(AUTOSTART));
         assert_eq!(text.matches("omafind toggle").count(), 1);
+    }
+
+    #[test]
+    fn a_rule_over_several_lines_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = dir.path().join(FILE);
+        install_in(dir.path(), ALL).unwrap();
+        let edited = std::fs::read_to_string(&ours).unwrap().replace(
+            "{ center = true })",
+            "{ -- (off\n  center = false,\n  title = \"a \\\" )\",\n})",
+        );
+        std::fs::write(&ours, &edited).unwrap();
+
+        assert_eq!(installed_in(dir.path()), ALL);
+        assert!(!install_in(dir.path(), ALL).unwrap());
+
+        // A later statement's setting isn't the window's.
+        let other = edited.replace("center = false,", "") + "x({ center = true })\n";
+        std::fs::write(&ours, &other).unwrap();
+        assert!(!installed_in(dir.path()).rules);
+    }
+
+    #[test]
+    fn parts_in_a_block_comment_come_back() {
+        for (open, close) in [("--[[", "]]"), ("--[==[", "]] ]==]")] {
+            let dir = tempfile::tempdir().unwrap();
+            let ours = dir.path().join(FILE);
+            install_in(dir.path(), ALL).unwrap();
+            let written = std::fs::read_to_string(&ours).unwrap();
+            let commented = format!("{open}\n{written}{close}\n");
+            std::fs::write(&ours, &commented).unwrap();
+
+            assert_eq!(installed_in(dir.path()), Parts::default());
+            assert!(install_in(dir.path(), ALL).unwrap());
+            assert_eq!(installed_in(dir.path()), ALL);
+            assert!(
+                std::fs::read_to_string(&ours)
+                    .unwrap()
+                    .starts_with(&commented)
+            );
+        }
     }
 }
