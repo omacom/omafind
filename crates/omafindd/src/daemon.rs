@@ -459,8 +459,11 @@ impl Coordinator {
             }
             state.roots = roots.clone();
         }
-        // The file may have new power settings too.
-        self.apply_gate();
+        // The file may have new power settings too. Pause for them now, but let the worker go on only once the crawl
+        // has taken what is left out now off the queue.
+        if !self.may_run() {
+            self.apply_gate();
+        }
         for root in &roots {
             let store = if root.code {
                 &self.code_store
@@ -470,7 +473,9 @@ impl Coordinator {
             store.add_root(&root.path, root.code)?;
         }
         self.watch_roots();
-        self.crawl_all()
+        self.crawl_all()?;
+        self.apply_gate();
+        Ok(())
     }
 
     fn set_paused(&mut self, paused: bool) -> Result<()> {
@@ -481,12 +486,14 @@ impl Coordinator {
         self.send_status()
     }
 
+    fn may_run(&self) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        !state.paused && state.power_ok()
+    }
+
     /// Pauses or resumes the worker to match the state, starting one when it may run and there is work.
     fn apply_gate(&mut self) {
-        let may_run = {
-            let state = self.shared.state.lock().unwrap();
-            !state.paused && state.power_ok()
-        };
+        let may_run = self.may_run();
         if let Some(worker) = &mut self.worker {
             let _ = worker
                 .stdin
