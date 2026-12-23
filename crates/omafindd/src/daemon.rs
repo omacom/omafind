@@ -459,6 +459,8 @@ impl Coordinator {
             }
             state.roots = roots.clone();
         }
+        // The file may have new power settings too.
+        self.apply_gate();
         for root in &roots {
             let store = if root.code {
                 &self.code_store
