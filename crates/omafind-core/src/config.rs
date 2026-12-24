@@ -67,34 +67,38 @@ pub fn path() -> PathBuf {
 impl Config {
     /// The config, or the defaults when there is none yet.
     pub fn load() -> Result<Self> {
-        let path = path();
-        if !path.exists() {
+        Self::load_from(&path())
+    }
+
+    fn load_from(path: &Path) -> Result<Self> {
+        if !path.try_exists()? {
             return Ok(Self::default());
         }
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
     /// Makes a change on top of what the file says now, since it is edited by hand too, and saves it. A file that can't
     /// be read or parsed is an error and stays as it is.
     pub fn change(change: impl FnOnce(&mut Self)) -> Result<Self> {
-        let mut config = Self::load()?;
-        change(&mut config);
-        config.save()?;
-        Ok(config)
+        Self::change_in(&crate::paths::config_dir(), change)
     }
 
-    pub fn save(&self) -> Result<()> {
-        let path = path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+    fn change_in(dir: &Path, change: impl FnOnce(&mut Self)) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        // The settings window and daemon can both be saving the same file.
+        let directory = std::fs::File::open(dir)?;
+        directory.lock()?;
+        let path = dir.join("config.toml");
+        let mut config = Self::load_from(&path)?;
+        change(&mut config);
         let text = format!(
             "# Omafind: local semantic file search. `omafind index <folders>` edits [index]; the rest is by hand.\n\n{}",
-            toml::to_string_pretty(self)?
+            toml::to_string_pretty(&config)?
         );
-        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+        Ok(config)
     }
 
     /// The folders as absolute paths (missing ones dropped).
@@ -159,22 +163,39 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_changes_keep_both_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                Config::change_in(dir.path(), |c| c.power.wait_for_ac = true).unwrap();
+            });
+            start.wait();
+            Config::change_in(dir.path(), |c| c.set_folders(&["/a".into()], &[])).unwrap();
+        });
+        let saved = Config::load_from(&dir.path().join("config.toml")).unwrap();
+        assert!(saved.power.wait_for_ac);
+        assert_eq!(saved.index.folders, ["/a"]);
+    }
+
+    #[test]
     fn a_change_keeps_what_was_set_by_hand() {
         let dir = tempfile::tempdir().unwrap();
-        // The only test here that reads the variable.
-        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path()) };
-        let set = |c: &mut Config| c.set_folders(&["/a".into()], &[]);
+        let path = dir.path().join("config.toml");
+        let set = || Config::change_in(dir.path(), |c| c.set_folders(&["/a".into()], &[]));
 
         // None yet: the defaults, with the change.
-        assert_eq!(Config::change(set).unwrap().index.folders, ["/a"]);
+        assert_eq!(set().unwrap().index.folders, ["/a"]);
 
-        std::fs::write(path(), "[index]\nexclude = [\"~/Private\"]\n").unwrap();
-        Config::change(set).unwrap();
-        assert_eq!(Config::load().unwrap().index.exclude, ["~/Private"]);
+        std::fs::write(&path, "[index]\nexclude = [\"~/Private\"]\n").unwrap();
+        set().unwrap();
+        let saved = Config::load_from(&path).unwrap();
+        assert_eq!(saved.index.exclude, ["~/Private"]);
 
         let typo = "[index]\nexclude = [\"~/Private\"\n";
-        std::fs::write(path(), typo).unwrap();
-        assert!(Config::change(set).is_err());
-        assert_eq!(std::fs::read_to_string(path()).unwrap(), typo);
+        std::fs::write(&path, typo).unwrap();
+        assert!(set().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), typo);
     }
 }
