@@ -231,7 +231,7 @@ fn window() -> Vec<Check> {
     // can't be told apart, so it is reported, never failed.
     checks.push(Check::new(
         true,
-        "SUPER + CTRL + G keybinding",
+        "keybinding",
         if parts.binding {
             "in ~/.config/hypr/omafind.lua"
         } else {

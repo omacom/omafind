@@ -1134,7 +1134,9 @@ impl Setup {
             }
             Row::Shortcut => {
                 let have = self.binding;
-                let label = if self.first_run {
+                let label = if have {
+                    "Shortcut to open Omafind"
+                } else if self.first_run {
                     "Add the shortcut"
                 } else {
                     "SUPER + CTRL + G opens Omafind"
@@ -1509,13 +1511,15 @@ impl Setup {
                      Its window rules go in ~/.config/hypr/omafind.lua either way; the shortcut is up to you.",
                     cx,
                 )))
-                .child(
-                    h_flex()
-                        .px(px(26.))
-                        .gap(px(8.))
-                        .items_center()
-                        .children(["SUPER", "+", "CTRL", "+", "G"].map(|k| keycap(k, cx))),
-                )
+                .when(!self.binding, |step| {
+                    step.child(
+                        h_flex()
+                            .px(px(26.))
+                            .gap(px(8.))
+                            .items_center()
+                            .children(["SUPER", "+", "CTRL", "+", "G"].map(|k| keycap(k, cx))),
+                    )
+                })
                 .child(v_flex().h(px(56.)).child(self.render_list(cx)))
                 .into_any_element(),
         };
