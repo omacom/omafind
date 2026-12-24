@@ -331,7 +331,8 @@ impl Coordinator {
                     }
                 }
                 Msg::SetPower(power) => {
-                    if self.change_config(|c| c.power = power.clone())? {
+                    if self.change_config(|c| c.power = power.clone()) {
+                        self.stop_worker()?;
                         self.crawl_all()?;
                     }
                     self.apply_gate();
@@ -386,12 +387,17 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Stops the worker and leaves the socket path free.
-    fn stop(&mut self) {
-        if let Some(mut worker) = self.worker.take() {
+    // A paused worker holds paths and row IDs. Wait before removing them, leaving WorkerExited to handle the restart.
+    fn stop_worker(&mut self) -> Result<()> {
+        if let Some(worker) = &mut self.worker {
             let _ = worker.stdin.write_all(b"quit\n");
-            let _ = worker.child.wait();
+            worker.child.wait()?;
         }
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        let _ = self.stop_worker();
         let _ = std::fs::remove_file(omafind_client::socket_path());
     }
 
@@ -418,60 +424,54 @@ impl Coordinator {
     }
 
     /// Returns whether the queue needs a fresh crawl for changed exclusions.
-    fn change_config(&mut self, change: impl Fn(&mut Config)) -> Result<bool> {
+    fn change_config(&self, change: impl Fn(&mut Config)) -> bool {
         let mut state = self.shared.state.lock().unwrap();
         let config = match Config::change(&change) {
             Ok(config) => config,
             Err(error) => {
                 crate::log!("can't update config: {error:#}");
                 change(&mut state.config);
-                return Ok(false);
+                return false;
             }
         };
         let changed = state.config.index.exclude != config.index.exclude;
         state.config = config;
-        drop(state);
-
-        // Even a paused worker holds a batch of paths and row IDs. Let it finish before the crawl removes those rows.
-        if changed && let Some(worker) = &mut self.worker {
-            let _ = worker.stdin.write_all(b"quit\n");
-            worker.child.wait()?;
-        }
-        Ok(changed)
+        changed
     }
 
     fn set_roots(&mut self, folders: Vec<PathBuf>, code: Vec<PathBuf>) -> Result<()> {
-        self.change_config(|c| c.set_folders(&folders, &code))?;
+        let exclusions_changed = self.change_config(|c| c.set_folders(&folders, &code));
+        let mut removed = Vec::new();
+        for (store, keep) in [(&self.store, &folders), (&self.code_store, &code)] {
+            for (path, is_code) in store.roots()? {
+                if !keep.contains(&path) {
+                    removed.push((path, is_code));
+                }
+            }
+        }
+        if exclusions_changed || !removed.is_empty() {
+            self.stop_worker()?;
+        }
+        for (path, is_code) in removed {
+            let store = if is_code {
+                &self.code_store
+            } else {
+                &self.store
+            };
+            store.remove_missing(&path, &HashSet::new())?;
+            store.remove_root(&path)?;
+        }
+
         let mut roots: Vec<Root> = folders
             .into_iter()
             .map(|path| Root { path, code: false })
             .collect();
         roots.extend(code.into_iter().map(|path| Root { path, code: true }));
-        {
-            let mut state = self.shared.state.lock().unwrap();
-            // Roots that went away take their files with them.
-            for store in [&self.store, &self.code_store] {
-                for (path, _) in store.roots()? {
-                    if !roots.iter().any(|r| r.path == path) {
-                        store.remove_missing(&path, &HashSet::new())?;
-                        store.remove_root(&path)?;
-                    }
-                }
-            }
-            state.roots = roots.clone();
-        }
+        self.shared.state.lock().unwrap().roots = roots;
         // The file may have new power settings too. Pause for them now, but let the worker go on only once the crawl
         // has taken what is left out now off the queue.
         if !self.may_run() {
             self.apply_gate();
-        }
-        for root in &roots {
-            let store = if root.code {
-                &self.code_store
-            } else {
-                &self.store
-            };
-            store.add_root(&root.path, root.code)?;
         }
         self.watch_roots();
         self.crawl_all()?;
@@ -522,6 +522,7 @@ impl Coordinator {
             } else {
                 &self.store
             };
+            store.add_root(&root.path, root.code)?;
             let mut keep = HashSet::with_capacity(candidates.len());
             for c in candidates
                 .iter()
