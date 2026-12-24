@@ -79,9 +79,7 @@ pub fn candidate_code_folders(config: &Config) -> Vec<(omafind_index::survey::Su
 
 /// Saves the folders and tells the daemon, when it runs.
 pub fn set_folders(folders: &[PathBuf], code: &[PathBuf]) -> Result<()> {
-    let mut config = Config::load().unwrap_or_default();
-    config.set_folders(folders, code);
-    config.save()?;
+    Config::change(|config| config.set_folders(folders, code))?;
     if omafind_client::Client::is_running() {
         let mut client = omafind_client::Client::connect()?;
         client.simple(&omafind_client::Request::SetRoots {
@@ -94,9 +92,7 @@ pub fn set_folders(folders: &[PathBuf], code: &[PathBuf]) -> Result<()> {
 
 /// Saves when indexing pauses for power and tells the daemon, when it runs.
 pub fn set_power(power: omafind_core::config::PowerConfig) -> Result<()> {
-    let mut config = Config::load().unwrap_or_default();
-    config.power = power.clone();
-    config.save()?;
+    Config::change(|config| config.power = power.clone())?;
     if omafind_client::Client::is_running() {
         let mut client = omafind_client::Client::connect()?;
         client.simple(&omafind_client::Request::SetPower {

@@ -477,39 +477,26 @@ fn index(
             .map(|p| omafind_index::indexer::resolve_root(p).map(|path| Root { path, code: true }))
             .collect::<Result<Vec<_>>>()?,
     );
-    // The folders are remembered in the config, which the daemon reads too (not for a test index elsewhere).
-    if !roots.is_empty() && *index_path == omafind_core::paths::index_path() {
-        let mut config = omafind_core::config::Config::load().unwrap_or_default();
-        config.set_folders(
-            &roots
-                .iter()
-                .filter(|r| !r.code)
-                .map(|r| r.path.clone())
-                .collect::<Vec<_>>(),
-            &roots
-                .iter()
-                .filter(|r| r.code)
-                .map(|r| r.path.clone())
-                .collect::<Vec<_>>(),
-        );
-        config.save()?;
+    let paths = |code| {
+        roots
+            .iter()
+            .filter(|r| r.code == code)
+            .map(|r| r.path.clone())
+            .collect::<Vec<_>>()
+    };
+    // A test index elsewhere shouldn't change the folders the daemon watches.
+    let remember = *index_path == omafind_core::paths::index_path();
+    if remember && !roots.is_empty() {
+        omafind_core::config::Config::change(|c| c.set_folders(&paths(false), &paths(true)))?;
     }
-    if Client::is_running() && !reset && *index_path == omafind_core::paths::index_path() {
+    if remember && !reset && Client::is_running() {
         let mut client = Client::connect()?;
         if roots.is_empty() {
             client.simple(&Request::Reindex)?;
         } else {
             client.simple(&Request::SetRoots {
-                folders: roots
-                    .iter()
-                    .filter(|r| !r.code)
-                    .map(|r| r.path.clone())
-                    .collect(),
-                code: roots
-                    .iter()
-                    .filter(|r| r.code)
-                    .map(|r| r.path.clone())
-                    .collect(),
+                folders: paths(false),
+                code: paths(true),
             })?;
         }
         if std::io::stderr().is_terminal() {

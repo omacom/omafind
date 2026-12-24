@@ -334,6 +334,8 @@ impl SearchView {
                         || matches!(status.state.as_str(), "crawling" | "starting"));
                 div()
                     .id("progress")
+                    .mr(px(12.))
+                    .truncate()
                     .when(busy, |d| {
                         d.hover(move |st| st.text_color(c.foreground))
                             .on_click(cx.listener(|this, _, _, cx| {

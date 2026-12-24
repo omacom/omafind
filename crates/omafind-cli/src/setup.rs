@@ -98,7 +98,7 @@ pub fn run(options: Options) -> Result<()> {
     }
 
     // 2. Folders.
-    let mut config = Config::load().unwrap_or_default();
+    let config = Config::load()?;
     let folders: Vec<PathBuf> = if !options.folders.is_empty() {
         options
             .folders
@@ -147,7 +147,10 @@ pub fn run(options: Options) -> Result<()> {
             "No folders chosen: `omafind index ~/Pictures ~/Documents` picks them later",
         )?;
     } else {
-        config.set_folders(&folders, &code);
+        if !dry {
+            // On top of the file as it is by now: it may have been edited while the questions were open.
+            Config::change(|config| config.set_folders(&folders, &code))?;
+        }
         let list = folders
             .iter()
             .chain(code.iter())
@@ -155,9 +158,6 @@ pub fn run(options: Options) -> Result<()> {
             .collect::<Vec<_>>()
             .join(", ");
         cliclack::log::success(format!("Indexing {list}"))?;
-        if !dry {
-            config.save()?;
-        }
     }
 
     // 3. The daemon.
