@@ -269,11 +269,20 @@ fn uninstall_in(dir: &Path) -> Result<Vec<PathBuf>> {
         matches!(l.trim(), REQUIRE_LINE | INTRO) || requires_omafind(l)
     })?;
     // A custom load alongside other code cannot be removed as a whole line.
-    let remaining = read(&main)?;
-    let referenced = String::from_utf8_lossy(&remaining)
-        .split(['"', '\''])
-        .any(|part| part == "hypr.omafind");
-    if owned && !referenced {
+    if statements(&String::from_utf8_lossy(&read(&main)?))
+        .iter()
+        .any(|s| {
+            (s.contains("require") || s.contains("dofile") || s.contains("loadfile"))
+                && s.split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word == "omafind")
+        })
+    {
+        anyhow::bail!(
+            "Remove the custom load of {FILE} from {} and run uninstall again",
+            main.display()
+        );
+    }
+    if owned {
         std::fs::remove_file(&ours)?;
         touched.push(ours);
     }
@@ -297,6 +306,25 @@ mod tests {
         rules: true,
         autostart: true,
     };
+
+    #[test]
+    fn custom_loads_need_manual_removal_before_deleting_the_file() {
+        for load in [
+            r#"require("hypr.omafind"); require("hypr.extra")"#,
+            "require [[hypr.omafind]]",
+            "require('hypr' .. '.omafind')",
+            "dofile(os.getenv('HOME') .. '/.config/hypr/omafind.lua')",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            install_in(dir.path(), ALL).unwrap();
+            let main = dir.path().join(HYPRLAND);
+            std::fs::write(&main, load).unwrap();
+
+            assert!(uninstall_in(dir.path()).is_err(), "{load}");
+            assert!(dir.path().join(FILE).exists());
+            assert_eq!(std::fs::read_to_string(main).unwrap(), load);
+        }
+    }
 
     #[test]
     fn cleanup_leaves_unrelated_lines_alone() {
