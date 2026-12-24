@@ -108,7 +108,7 @@ pub struct Candidates {
     pub index_bytes: u64,
     pub text_model: bool,
     pub media_model: bool,
-    /// The SUPER + CTRL + G binding is already in ~/.config/hypr/omafind.lua.
+    /// A shortcut to open Omafind is already in ~/.config/hypr/omafind.lua.
     pub binding: bool,
 }
 
