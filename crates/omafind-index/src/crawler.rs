@@ -1,5 +1,6 @@
 //! Walking the chosen folders and listing what to index, under `rules`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,25 +41,41 @@ pub struct Skipped {
 
 /// Every indexable file under `root`, plus what was skipped. Hidden entries and `.gitignore`d files never appear.
 pub fn crawl(root: &Root) -> (Vec<Candidate>, Skipped) {
+    crawl_folder(root, &root.path)
+}
+
+/// The caller has checked the starting folder, which the walk itself never skips.
+pub fn crawl_folder(root: &Root, folder: &Path) -> (Vec<Candidate>, Skipped) {
     let mut out = Vec::new();
-    let skipped = walk(root, |c| {
+    let skipped = walk_from(root, folder, |c| {
         out.push(c);
         true
     });
     (out, skipped)
 }
 
-/// What `crawl` lists of `root` in `folder`, somewhere below it: for a folder that is new or got another name.
-pub fn crawl_folder(root: &Root, folder: &Path) -> Vec<Candidate> {
-    let mut out = Vec::new();
-    // The walk leaves out folders it comes across, not the one it starts in.
-    if !below(root, folder).any(|dir| is_left_out(dir) || is_huge(dir)) {
-        walk_from(root, folder, |c| {
-            out.push(c);
-            true
-        });
+/// Reuse ignore files and directory counts for one batch of watcher events. Both can change between batches.
+pub fn change_filter(root: &Root) -> impl FnMut(&Path, bool) -> bool {
+    let mut matcher = walker(&root.path).build_matchers().pop().unwrap();
+    let mut skipped = HashMap::new();
+    move |path, is_dir| {
+        let Ok(relative) = path.strip_prefix(&root.path) else {
+            return false;
+        };
+        if matcher.matched(relative, is_dir).is_ignore() {
+            return false;
+        }
+        let folder = if is_dir {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        !below(root, folder).any(|dir| {
+            *skipped
+                .entry(dir.to_owned())
+                .or_insert_with(|| dir.is_symlink() || is_left_out(dir) || is_huge(dir))
+        })
     }
-    out
 }
 
 /// `folder` and the folders above it, up to but not including `root`: that one was chosen, so no rule leaves it out.
@@ -81,6 +98,21 @@ fn is_huge(dir: &Path) -> bool {
         .is_ok_and(|dir| dir.take(rules::MAX_DIR_ENTRIES + 1).count() > rules::MAX_DIR_ENTRIES)
 }
 
+fn walker(folder: &Path) -> WalkBuilder {
+    // `.gitignore` rules apply only inside git repositories: a dotfiles repo in $HOME with a `*` ignore file
+    // must not hide the whole home directory.
+    let mut builder = WalkBuilder::new(folder);
+    builder
+        .hidden(true)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .require_git(true)
+        .follow_links(false)
+        .same_file_system(true);
+    builder
+}
+
 /// Walks `root`, handing each candidate to `each` until it returns false. Returns what was skipped.
 pub fn walk(root: &Root, each: impl FnMut(Candidate) -> bool) -> Skipped {
     walk_from(root, &root.path, each)
@@ -97,16 +129,7 @@ fn walk_from(root: &Root, folder: &Path, mut each: impl FnMut(Candidate) -> bool
     // (depth, inside a code project) for the directories on the current path.
     let mut stack: Vec<(usize, bool)> = vec![(0, in_code_project(root, folder))];
 
-    // `.gitignore` rules apply only inside git repositories: a dotfiles repo in $HOME with a `*` ignore file
-    // must not hide the whole home directory.
-    let walker = WalkBuilder::new(folder)
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(true)
-        .require_git(true)
-        .follow_links(false)
-        .same_file_system(true)
+    let walker = walker(folder)
         .filter_entry(move |entry| {
             if !entry.file_type().is_some_and(|t| t.is_dir()) || entry.depth() == 0 {
                 return true;
@@ -276,8 +299,15 @@ mod tests {
             path: p.to_path_buf(),
             code: false,
         };
+        std::fs::create_dir(p.join(".git")).unwrap();
+        std::fs::write(p.join(".gitignore"), "ignored.txt\nprivate/\n").unwrap();
         let names = |root: &Root, folder: &str| -> Vec<String> {
-            let mut names: Vec<String> = crawl_folder(root, &p.join(folder))
+            let path = p.join(folder);
+            if !change_filter(root)(&path, true) {
+                return Vec::new();
+            }
+            let mut names: Vec<String> = crawl_folder(root, &path)
+                .0
                 .iter()
                 .map(|c| c.path.strip_prefix(p).unwrap().display().to_string())
                 .collect();
@@ -288,6 +318,13 @@ mod tests {
         assert_eq!(names(&root, "proj/new"), ["proj/new/Screenshot-1.png"]);
         for folder in ["plain/repo", "image", "image/usr", ".hidden/x"] {
             assert!(names(&root, folder).is_empty(), "{folder}");
+        }
+        {
+            let mut include = change_filter(&root);
+            assert!(include(&p.join("plain/b.md"), false));
+            assert!(!include(&p.join("ignored.txt"), false));
+            assert!(!include(&p.join("private/new"), true));
+            assert!(!include(&p.join("image/usr/a.md"), false));
         }
         assert!(!in_code_project(&root, p));
         root.code = true;
