@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -71,7 +71,7 @@ impl State {
                 code: r.code,
             })
             .collect();
-        // Crawl parents first so their cleanup never has the last word on a separately chosen subfolder.
+        // The watcher searches backwards for the most specific root in each index.
         roots.sort_by_key(|r| r.path.components().count());
         (roots, self.config.excludes())
     }
@@ -193,6 +193,25 @@ struct Coordinator {
     tx: Sender<Msg>,
     watcher: Option<notify::RecommendedWatcher>,
     last_status: Instant,
+}
+
+// Deleting and reinserting a nested root's files would discard their chunks and vectors.
+fn remove_missing(
+    store: &Store,
+    folder: &Path,
+    keep: &HashSet<PathBuf>,
+    roots: &[omafind_index::Root],
+    code: bool,
+) -> Result<usize> {
+    store.remove_unless(folder, |path| {
+        keep.contains(path)
+            || roots.iter().any(|r| {
+                r.code == code
+                    && r.path != folder
+                    && r.path.starts_with(folder)
+                    && path.starts_with(&r.path)
+            })
+    })
 }
 
 pub fn main() -> Result<()> {
@@ -534,7 +553,7 @@ impl Coordinator {
                 }
             }
             total += keep.len();
-            store.remove_missing(&root.path, &keep)?;
+            remove_missing(store, &root.path, &keep, &roots, root.code)?;
         }
         crate::log!(
             "crawled {} roots: {total} files, {pending} to index, {:.1} s",
@@ -549,7 +568,7 @@ impl Coordinator {
     /// Files the watcher saw change.
     fn changed(&mut self, mut paths: Vec<PathBuf>) -> Result<()> {
         let (roots, excludes) = self.shared.state.lock().unwrap().crawl_paths();
-        // A parent rescan can also drop files that only a nested root includes. Visit those roots last.
+        // A folder moved into place may contain roots that the parent walk skips.
         for root in &roots {
             if paths
                 .iter()
@@ -585,7 +604,7 @@ impl Coordinator {
                             store.see_file(&c.path, c.mtime, c.size as i64, c.kind)?;
                             keep.insert(c.path);
                         }
-                        store.remove_missing(&path, &keep)?;
+                        remove_missing(store, &path, &keep, &roots, code)?;
                         touched += keep.len();
                     }
                     Ok(meta) if meta.is_file() => {
@@ -623,7 +642,7 @@ impl Coordinator {
                         // Gone (or not a plain file any more): the path itself, and everything that was under it when it
                         // was a folder.
                         let removed = store.remove_file(&path)? as usize
-                            + store.remove_missing(&path, &HashSet::new())?;
+                            + remove_missing(store, &path, &HashSet::new(), &roots, code)?;
                         if removed > 0 {
                             crate::log!(
                                 "{} gone: {removed} files dropped",
@@ -770,4 +789,24 @@ impl Coordinator {
         }
         Ok(())
     }
+}
+
+#[test]
+fn a_nested_root_cleans_up_its_own_files() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let roots = [omafind_index::Root {
+        path: "/docs/archive".into(),
+        code: false,
+    }];
+    let note = roots[0].path.join("note.md");
+    store.see_file(&note, 1, 1, omafind_core::FileKind::Doc)?;
+
+    let empty = HashSet::new();
+    let parent = Path::new("/docs");
+    assert_eq!(remove_missing(&store, parent, &empty, &roots, false)?, 0);
+    assert_eq!(
+        remove_missing(&store, &roots[0].path, &empty, &roots, false)?,
+        1
+    );
+    Ok(())
 }
