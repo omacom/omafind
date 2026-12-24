@@ -42,7 +42,10 @@ pub fn start(roots: Vec<PathBuf>, tx: Sender<Msg>) -> notify::Result<notify::Rec
                         }
                         for path in event.paths {
                             // Hidden and skipped directories below a root never matter.
-                            let below_root = roots.iter().find_map(|r| path.strip_prefix(r).ok());
+                            let below_root = roots
+                                .iter()
+                                .filter_map(|r| path.strip_prefix(r).ok())
+                                .min_by_key(|rel| rel.components().count());
                             if below_root.is_none_or(|rel| {
                                 rel.components().any(|c| {
                                     c.as_os_str()

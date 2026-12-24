@@ -689,6 +689,11 @@ impl Store {
         root: &Path,
         keep: &std::collections::HashSet<PathBuf>,
     ) -> Result<usize> {
+        self.remove_unless(root, |path| keep.contains(path))
+    }
+
+    /// A folder can contain other chosen roots whose own scans decide which files to keep.
+    pub fn remove_unless(&self, root: &Path, keep: impl Fn(&Path) -> bool) -> Result<usize> {
         let prefix = format!("{}/", root.to_string_lossy().trim_end_matches('/'));
         let mut stmt = self
             .conn
@@ -705,7 +710,7 @@ impl Store {
                 Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?)))
             })?
             .filter_map(|r| r.ok())
-            .filter(|(_, path)| !keep.contains(path))
+            .filter(|(_, path)| !keep(path))
             .map(|(id, _)| id)
             .collect();
         // One transaction: a removed folder can be tens of thousands of files, each taking its chunks, vectors and

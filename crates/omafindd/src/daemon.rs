@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -12,7 +12,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use omafind_client::{Event, Root, Status};
 use omafind_core::config::Config;
-use omafind_index::crawler::crawl;
+use omafind_index::crawler::{change_filter, crawl, crawl_folder, in_code_project};
 use omafind_store::Store;
 
 use crate::power::PowerState;
@@ -62,6 +62,20 @@ pub struct State {
 }
 
 impl State {
+    fn crawl_paths(&self) -> (Vec<omafind_index::Root>, Vec<PathBuf>) {
+        let mut roots: Vec<_> = self
+            .roots
+            .iter()
+            .map(|r| omafind_index::Root {
+                path: r.path.clone(),
+                code: r.code,
+            })
+            .collect();
+        // The watcher searches backwards for the most specific root in each index.
+        roots.sort_by_key(|r| r.path.components().count());
+        (roots, self.config.excludes())
+    }
+
     fn power_ok(&self) -> bool {
         !(self.config.power.pause_in_power_saver && self.power.power_saver)
             && !(self.config.power.wait_for_ac && self.power.on_battery)
@@ -179,6 +193,25 @@ struct Coordinator {
     tx: Sender<Msg>,
     watcher: Option<notify::RecommendedWatcher>,
     last_status: Instant,
+}
+
+// Deleting and reinserting a nested root's files would discard their chunks and vectors.
+fn remove_missing(
+    store: &Store,
+    folder: &Path,
+    keep: &HashSet<PathBuf>,
+    roots: &[omafind_index::Root],
+    code: bool,
+) -> Result<usize> {
+    store.remove_unless(folder, |path| {
+        keep.contains(path)
+            || roots.iter().any(|r| {
+                r.code == code
+                    && r.path != folder
+                    && r.path.starts_with(folder)
+                    && path.starts_with(&r.path)
+            })
+    })
 }
 
 pub fn main() -> Result<()> {
@@ -491,18 +524,14 @@ impl Coordinator {
     }
 
     fn crawl_all(&mut self) -> Result<()> {
-        let roots = self.shared.state.lock().unwrap().roots.clone();
+        let (roots, excludes) = self.shared.state.lock().unwrap().crawl_paths();
         self.shared.state.lock().unwrap().crawling = true;
         self.send_status()?;
-        let excludes = self.shared.state.lock().unwrap().config.excludes();
         let started = Instant::now();
         let mut total = 0;
         let mut pending = 0;
         for root in &roots {
-            let (candidates, _) = crawl(&omafind_index::Root {
-                path: root.path.clone(),
-                code: root.code,
-            });
+            let (candidates, _) = crawl(root);
             let store = if root.code {
                 &self.code_store
             } else {
@@ -524,7 +553,7 @@ impl Coordinator {
                 }
             }
             total += keep.len();
-            store.remove_missing(&root.path, &keep)?;
+            remove_missing(store, &root.path, &keep, &roots, root.code)?;
         }
         crate::log!(
             "crawled {} roots: {total} files, {pending} to index, {:.1} s",
@@ -537,94 +566,90 @@ impl Coordinator {
     }
 
     /// Files the watcher saw change.
-    fn changed(&mut self, paths: Vec<PathBuf>) -> Result<()> {
-        let (roots, excludes) = {
-            let state = self.shared.state.lock().unwrap();
-            (state.roots.clone(), state.config.excludes())
-        };
+    fn changed(&mut self, mut paths: Vec<PathBuf>) -> Result<()> {
+        let (roots, excludes) = self.shared.state.lock().unwrap().crawl_paths();
+        // A folder moved into place may contain roots that the parent walk skips.
+        for root in &roots {
+            if paths
+                .iter()
+                .any(|p| root.path != *p && root.path.starts_with(p))
+            {
+                paths.push(root.path.clone());
+            }
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        let mut filters: Vec<_> = roots.iter().map(|r| (r, change_filter(r))).collect();
         let mut touched = 0;
         for path in paths {
             if omafind_core::config::is_excluded(&path, &excludes) {
                 continue;
             }
-            let Some(root) = roots.iter().find(|r| path.starts_with(&r.path)) else {
-                continue;
-            };
-            let store = if root.code {
-                &self.code_store
-            } else {
-                &self.store
-            };
-            if path.is_dir() {
-                // A new or renamed folder: its contents in one go.
-                let (candidates, _) = crawl(&omafind_index::Root {
-                    path: path.clone(),
-                    code: root.code,
-                });
-                let mut keep = HashSet::new();
-                for c in &candidates {
-                    store.see_file(&c.path, c.mtime, c.size as i64, c.kind)?;
-                    keep.insert(c.path.clone());
-                }
-                store.remove_missing(&path, &keep)?;
-                touched += candidates.len();
-                continue;
-            }
-            match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_file() => {
-                    let inside_code = !root.code
-                        && path.parent().is_some_and(|p| {
-                            p.ancestors()
-                                .take_while(|a| a.starts_with(&root.path))
-                                .any(omafind_index::rules::is_code_project)
-                        });
-                    let kind = if root.code {
-                        omafind_extract::code::is_code(&path)
-                            .then_some(omafind_core::FileKind::Code)
-                    } else {
-                        omafind_extract::classify::classify(&path)
-                            .filter(|k| omafind_extract::supported(*k))
-                    };
-                    let hidden = path.strip_prefix(&root.path).ok().is_some_and(|rel| {
-                        rel.components().any(|c| {
-                            c.as_os_str()
-                                .to_str()
-                                .is_some_and(|s| s.starts_with('.') && s.len() > 1)
-                        })
-                    });
-                    let wanted = kind.is_some_and(|k| {
-                        !omafind_index::rules::is_secret(&path)
-                            && omafind_index::rules::size_ok(k, meta.len())
-                            && (!inside_code || k == omafind_core::FileKind::Screenshot)
-                            && !hidden
-                    });
-                    match (wanted, kind) {
-                        (true, Some(kind)) => {
-                            let mtime = meta
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs() as i64)
-                                .unwrap_or(0);
-                            store.see_file(&path, mtime, meta.len() as i64, kind)?;
-                            touched += 1;
+            for (code, store) in [(false, &self.store), (true, &self.code_store)] {
+                let Some((root, include)) = filters
+                    .iter_mut()
+                    .rfind(|(r, _)| r.code == code && path.starts_with(&r.path))
+                else {
+                    continue;
+                };
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_dir() && include(&path, true) => {
+                        // A new or renamed folder: its contents in one go.
+                        let mut keep = HashSet::new();
+                        let (candidates, _) = crawl_folder(root, &path);
+                        for c in candidates
+                            .into_iter()
+                            .filter(|c| !omafind_core::config::is_excluded(&c.path, &excludes))
+                        {
+                            store.see_file(&c.path, c.mtime, c.size as i64, c.kind)?;
+                            keep.insert(c.path);
                         }
-                        _ => {
-                            store.remove_file(&path)?;
+                        remove_missing(store, &path, &keep, &roots, code)?;
+                        touched += keep.len();
+                    }
+                    Ok(meta) if meta.is_file() => {
+                        let inside_code = path.parent().is_some_and(|p| in_code_project(root, p));
+                        let kind = if root.code {
+                            omafind_extract::code::is_code(&path)
+                                .then_some(omafind_core::FileKind::Code)
+                        } else {
+                            omafind_extract::classify::classify(&path)
+                                .filter(|k| omafind_extract::supported(*k))
+                        };
+                        let wanted = kind.is_some_and(|k| {
+                            !omafind_index::rules::is_secret(&path)
+                                && omafind_index::rules::size_ok(k, meta.len())
+                                && (!inside_code || k == omafind_core::FileKind::Screenshot)
+                                && include(&path, false)
+                        });
+                        match (wanted, kind) {
+                            (true, Some(kind)) => {
+                                let mtime = meta
+                                    .modified()
+                                    .ok()
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(0);
+                                store.see_file(&path, mtime, meta.len() as i64, kind)?;
+                                touched += 1;
+                            }
+                            _ => {
+                                store.remove_file(&path)?;
+                            }
                         }
                     }
-                }
-                _ => {
-                    // Gone (or not a plain file any more): the path itself, and everything that was under it when it
-                    // was a folder.
-                    let removed = store.remove_file(&path)? as usize
-                        + store.remove_missing(&path, &HashSet::new())?;
-                    if removed > 0 {
-                        crate::log!(
-                            "{} gone: {removed} files dropped",
-                            omafind_core::paths::tilde(&path)
-                        );
-                        touched += removed;
+                    _ => {
+                        // Gone (or not a plain file any more): the path itself, and everything that was under it when it
+                        // was a folder.
+                        let removed = store.remove_file(&path)? as usize
+                            + remove_missing(store, &path, &HashSet::new(), &roots, code)?;
+                        if removed > 0 {
+                            crate::log!(
+                                "{} gone: {removed} files dropped",
+                                omafind_core::paths::tilde(&path)
+                            );
+                            touched += removed;
+                        }
                     }
                 }
             }
@@ -764,4 +789,24 @@ impl Coordinator {
         }
         Ok(())
     }
+}
+
+#[test]
+fn a_nested_root_cleans_up_its_own_files() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let roots = [omafind_index::Root {
+        path: "/docs/archive".into(),
+        code: false,
+    }];
+    let note = roots[0].path.join("note.md");
+    store.see_file(&note, 1, 1, omafind_core::FileKind::Doc)?;
+
+    let empty = HashSet::new();
+    let parent = Path::new("/docs");
+    assert_eq!(remove_missing(&store, parent, &empty, &roots, false)?, 0);
+    assert_eq!(
+        remove_missing(&store, &roots[0].path, &empty, &roots, false)?,
+        1
+    );
+    Ok(())
 }
