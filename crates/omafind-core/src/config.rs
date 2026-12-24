@@ -76,7 +76,17 @@ impl Config {
         }
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        // On one line: the window's footer has room for no more, and toml's own text draws the file over several.
+        toml::from_str(&text).map_err(|error| {
+            let at = error.span().map_or(0, |span| span.start.min(text.len()));
+            let line = text.as_bytes()[..at]
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count()
+                + 1;
+            let why = error.message().lines().collect::<Vec<_>>().join(", ");
+            anyhow::anyhow!("{} line {line}: {why}", crate::paths::tilde(path))
+        })
     }
 
     /// Makes a change on top of what the file says now, since it is edited by hand too, and saves it. A file that can't
@@ -195,7 +205,10 @@ mod tests {
 
         let typo = "[index]\nexclude = [\"~/Private\"\n";
         std::fs::write(&path, typo).unwrap();
-        assert!(set().is_err());
+        // The settings window shows this in its one-line footer.
+        let error = format!("{:#}", set().unwrap_err());
+        assert!(error.contains("config.toml line 2: "), "{error}");
+        assert!(!error.contains('\n'), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), typo);
     }
 }
