@@ -17,6 +17,8 @@ use anyhow::{Context, Result};
 pub const MARKER: &str = "-- omafind";
 pub const FILE: &str = "omafind.lua";
 const HYPRLAND: &str = "hyprland.lua";
+const HEADER: &str = "-- Omafind: written by `omafind setup`; `omafind uninstall` removes it. Edit freely, Omafind only adds what is missing.\n";
+const INTRO: &str = "-- Omafind: search your files (omafind.lua is written by `omafind setup`).";
 pub const REQUIRE_LINE: &str = "require(\"hypr.omafind\") -- omafind";
 
 pub const BINDING: &str = "o.bind(\"SUPER + CTRL + G\", \"Omafind\", \"omafind toggle\")";
@@ -80,10 +82,17 @@ fn drop_lines(path: &Path, matches: impl Fn(&str) -> bool) -> Result<bool> {
     Ok(true)
 }
 
+fn requires_omafind(line: &str) -> bool {
+    matches!(
+        line.trim(),
+        r#"require("hypr.omafind")"# | "require('hypr.omafind')"
+    )
+}
+
 fn is_required(hyprland_lua: &[u8]) -> bool {
-    String::from_utf8_lossy(hyprland_lua)
-        .lines()
-        .any(|l| l.trim() == REQUIRE_LINE || l.trim() == "require(\"hypr.omafind\")")
+    statements(&String::from_utf8_lossy(hyprland_lua))
+        .iter()
+        .any(|s| requires_omafind(s))
 }
 
 /// The length of the `[[…]]` or `[=[…]=]` that `text` starts with, up to the end when it isn't closed.
@@ -131,7 +140,11 @@ fn statements(text: &str) -> Vec<String> {
             '[' => len = long_bracket(rest).unwrap_or(len),
             '(' | '{' => depth += 1,
             ')' | '}' => depth = depth.saturating_sub(1),
-            '\n' if depth == 0 => all.push(std::mem::take(&mut current)),
+            '\n' | ';' if depth == 0 => {
+                all.push(std::mem::take(&mut current));
+                rest = &rest[len..];
+                continue;
+            }
             _ => {}
         }
         current.push_str(&rest[..len]);
@@ -154,7 +167,11 @@ fn has_rule(code: &[String], rule: &str) -> bool {
 /// Which parts `code` has, by what they do rather than word for word: the user may have picked another key or size.
 fn parts_in(code: &[String]) -> Parts {
     Parts {
-        binding: code.iter().any(|s| s.contains("omafind toggle")),
+        binding: code.iter().any(|s| {
+            s.split_once('(').is_some_and(|(name, args)| {
+                name.trim_end().ends_with(".bind") && args.contains("omafind toggle")
+            })
+        }),
         rules: RULES.lines().all(|rule| has_rule(code, rule)),
         autostart: code
             .iter()
@@ -206,7 +223,7 @@ fn install_in(dir: &Path, wanted: Parts) -> Result<bool> {
         text.push('\n');
     }
     if existing.is_empty() {
-        text.insert_str(0, "-- Omafind: written by `omafind setup`; `omafind uninstall` removes it. Edit freely, Omafind only adds what is missing.\n");
+        text.insert_str(0, HEADER);
     }
     std::fs::create_dir_all(dir)?;
     let mut changed = false;
@@ -215,13 +232,7 @@ fn install_in(dir: &Path, wanted: Parts) -> Result<bool> {
         changed = true;
     }
     if !is_required(&hyprland) {
-        append(
-            &main,
-            &hyprland,
-            &format!(
-                "\n-- Omafind: search your files (omafind.lua is written by `omafind setup`).\n{REQUIRE_LINE}\n"
-            ),
-        )?;
+        append(&main, &hyprland, &format!("\n{INTRO}\n{REQUIRE_LINE}\n"))?;
         changed = true;
     }
     Ok(changed)
@@ -232,14 +243,19 @@ fn remove_legacy_lines(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut touched = Vec::new();
     for file in ["bindings.lua", "windows.lua", "autostart.lua"] {
         let path = dir.join(file);
-        if drop_lines(&path, |l| l.contains(MARKER))? {
+        if drop_lines(&path, |l| {
+            l.trim_end().strip_suffix(MARKER).is_some_and(|code| {
+                let code = code.trim();
+                code == BINDING || code == AUTOSTART || RULES.lines().any(|rule| rule == code)
+            })
+        })? {
             touched.push(path);
         }
     }
     Ok(touched)
 }
 
-/// Removes `omafind.lua`, its require line, and any legacy lines. Returns what was touched.
+/// Removes the generated file, its require line, and any legacy lines. Returns what was touched.
 pub fn uninstall() -> Result<Vec<PathBuf>> {
     uninstall_in(&config_dir())
 }
@@ -247,11 +263,17 @@ pub fn uninstall() -> Result<Vec<PathBuf>> {
 fn uninstall_in(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut touched = remove_legacy_lines(dir)?;
     let (ours, main) = (dir.join(FILE), dir.join(HYPRLAND));
+    let owned = read(&ours)?.starts_with(HEADER.as_bytes());
     // The line that loads the file goes first: without the file it would be an error in Hyprland.
     let unloaded = drop_lines(&main, |l| {
-        l.contains("hypr.omafind") || l.contains("-- Omafind: search your files")
+        matches!(l.trim(), REQUIRE_LINE | INTRO) || requires_omafind(l)
     })?;
-    if ours.exists() {
+    // A custom load alongside other code cannot be removed as a whole line.
+    let remaining = read(&main)?;
+    let referenced = String::from_utf8_lossy(&remaining)
+        .split(['"', '\''])
+        .any(|part| part == "hypr.omafind");
+    if owned && !referenced {
         std::fs::remove_file(&ours)?;
         touched.push(ours);
     }
@@ -275,6 +297,64 @@ mod tests {
         rules: true,
         autostart: true,
     };
+
+    #[test]
+    fn cleanup_leaves_unrelated_lines_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join(HYPRLAND);
+        let bindings = dir.path().join("bindings.lua");
+        let module = b"-- caf\xe9\nrequire(\"hypr.omafind_extra\")\n";
+        let user = b"o.bind('SUPER + B', 'Browser', 'firefox') -- omafind uses F\n-- caf\xe9\n";
+        std::fs::write(&main, module).unwrap();
+        let legacy = format!("{BINDING} {MARKER}\n");
+        std::fs::write(&bindings, [user.as_slice(), legacy.as_bytes()].concat()).unwrap();
+
+        install_in(dir.path(), ALL).unwrap();
+        assert_eq!(std::fs::read(&bindings).unwrap(), user);
+        uninstall_in(dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read(&main).unwrap().trim_ascii_end(),
+            module.trim_ascii_end()
+        );
+        assert!(!dir.path().join(FILE).exists());
+    }
+
+    #[test]
+    fn a_commented_require_does_not_load_omafind() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join(HYPRLAND);
+        let comment = format!("--[[\n{REQUIRE_LINE}\n]]\n");
+        std::fs::write(&main, &comment).unwrap();
+
+        install_in(dir.path(), ALL).unwrap();
+        let text = std::fs::read_to_string(&main).unwrap();
+        assert!(text.strip_prefix(&comment).unwrap().contains(REQUIRE_LINE));
+        assert!(!install_in(dir.path(), ALL).unwrap());
+    }
+
+    #[test]
+    fn a_command_string_is_not_a_binding() {
+        assert!(!parts_in(&statements("local cmd = 'omafind toggle'")).binding);
+    }
+
+    #[test]
+    fn uninstall_keeps_a_file_that_predates_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = dir.path().join(FILE);
+        let user = b"-- my shortcuts\no.bind('SUPER + F', 'Find', 'omafind toggle')\n";
+        std::fs::write(&ours, user).unwrap();
+        install_in(dir.path(), ALL).unwrap();
+        uninstall_in(dir.path()).unwrap();
+        assert!(std::fs::read(ours).unwrap().starts_with(user));
+    }
+
+    #[test]
+    fn another_window_on_the_same_line_does_not_count() {
+        let code = statements(
+            "o.window({ class = '^omafind$' }, { float = true }); o.window({ class = '^x$' }, { center = true, workspace = 'special:z' })",
+        );
+        assert!(!parts_in(&code).rules);
+    }
 
     #[test]
     fn a_config_that_isnt_utf8_is_kept() {
