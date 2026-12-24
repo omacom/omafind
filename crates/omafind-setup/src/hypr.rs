@@ -82,7 +82,7 @@ fn drop_lines(path: &Path, matches: impl Fn(&str) -> bool) -> Result<bool> {
     Ok(true)
 }
 
-fn requires_omafind(line: &str) -> bool {
+fn standalone_require(line: &str) -> bool {
     matches!(
         line.trim(),
         r#"require("hypr.omafind")"# | "require('hypr.omafind')"
@@ -92,7 +92,14 @@ fn requires_omafind(line: &str) -> bool {
 fn is_required(hyprland_lua: &[u8]) -> bool {
     statements(&String::from_utf8_lossy(hyprland_lua))
         .iter()
-        .any(|s| requires_omafind(s))
+        .any(|s| {
+            let s = s.trim();
+            (s.contains("require") && s.contains("hypr")
+                || s.contains("dofile")
+                || s.contains("loadfile") && s.ends_with("()"))
+                && s.split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word == "omafind")
+        })
 }
 
 /// The length of the `[[…]]` or `[=[…]=]` that `text` starts with, up to the end when it isn't closed.
@@ -201,9 +208,16 @@ pub fn install(wanted: Parts) -> Result<bool> {
 fn install_in(dir: &Path, wanted: Parts) -> Result<bool> {
     let (ours, main) = (dir.join(FILE), dir.join(HYPRLAND));
     let (existing, hyprland) = (read(&ours)?, read(&main)?);
-    remove_legacy_lines(dir)?;
+    let required = is_required(&hyprland);
     let current = statements(&String::from_utf8_lossy(&existing));
     let have = parts_in(&current);
+    if !required && have.binding && !wanted.binding {
+        anyhow::bail!(
+            "Loading {} would enable its shortcut. Remove the binding or choose to enable it.",
+            ours.display()
+        );
+    }
+    remove_legacy_lines(dir)?;
     let mut text = String::new();
     if wanted.binding && !have.binding {
         text.push_str("\n-- Show or hide the search window.\n");
@@ -231,7 +245,7 @@ fn install_in(dir: &Path, wanted: Parts) -> Result<bool> {
         append(&ours, &existing, &text)?;
         changed = true;
     }
-    if !is_required(&hyprland) {
+    if !required {
         append(&main, &hyprland, &format!("\n{INTRO}\n{REQUIRE_LINE}\n"))?;
         changed = true;
     }
@@ -266,17 +280,10 @@ fn uninstall_in(dir: &Path) -> Result<Vec<PathBuf>> {
     let owned = read(&ours)?.starts_with(HEADER.as_bytes());
     // The line that loads the file goes first: without the file it would be an error in Hyprland.
     let unloaded = drop_lines(&main, |l| {
-        matches!(l.trim(), REQUIRE_LINE | INTRO) || requires_omafind(l)
+        matches!(l.trim(), REQUIRE_LINE | INTRO) || standalone_require(l)
     })?;
     // A custom load alongside other code cannot be removed as a whole line.
-    if statements(&String::from_utf8_lossy(&read(&main)?))
-        .iter()
-        .any(|s| {
-            (s.contains("require") || s.contains("dofile") || s.contains("loadfile"))
-                && s.split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .any(|word| word == "omafind")
-        })
-    {
+    if is_required(&read(&main)?) {
         anyhow::bail!(
             "Remove the custom load of {FILE} from {} and run uninstall again",
             main.display()
@@ -308,18 +315,38 @@ mod tests {
     };
 
     #[test]
+    fn declining_the_shortcut_does_not_activate_a_dormant_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = dir.path().join(FILE);
+        let binding = "o.bind('SUPER + F', 'Find', 'omafind toggle')";
+        std::fs::write(&ours, binding).unwrap();
+        let no_key = Parts {
+            binding: false,
+            ..ALL
+        };
+        assert!(install_in(dir.path(), no_key).is_err());
+        assert!(!dir.path().join(HYPRLAND).exists());
+        assert_eq!(std::fs::read_to_string(ours).unwrap(), binding);
+        assert!(install_in(dir.path(), ALL).unwrap());
+        assert!(!install_in(dir.path(), no_key).unwrap());
+    }
+
+    #[test]
     fn custom_loads_need_manual_removal_before_deleting_the_file() {
         for load in [
             r#"require("hypr.omafind"); require("hypr.extra")"#,
             "require [[hypr.omafind]]",
+            "local search = require('hypr.omafind')",
             "require('hypr' .. '.omafind')",
             "dofile(os.getenv('HOME') .. '/.config/hypr/omafind.lua')",
+            "loadfile(os.getenv('HOME') .. '/.config/hypr/omafind.lua')()",
         ] {
             let dir = tempfile::tempdir().unwrap();
             install_in(dir.path(), ALL).unwrap();
             let main = dir.path().join(HYPRLAND);
             std::fs::write(&main, load).unwrap();
 
+            assert!(!install_in(dir.path(), ALL).unwrap(), "{load}");
             assert!(uninstall_in(dir.path()).is_err(), "{load}");
             assert!(dir.path().join(FILE).exists());
             assert_eq!(std::fs::read_to_string(main).unwrap(), load);
