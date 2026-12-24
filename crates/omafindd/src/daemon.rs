@@ -181,18 +181,6 @@ struct Coordinator {
     last_status: Instant,
 }
 
-/// Changes the config in the file, which may have been edited since the daemon read it, and takes the result. When the
-/// file can't be changed, the change still holds until the daemon stops.
-fn change_config(config: &mut Config, change: impl Fn(&mut Config)) {
-    match Config::change(&change) {
-        Ok(changed) => *config = changed,
-        Err(error) => {
-            crate::log!("can't save config: {error:#}");
-            change(config);
-        }
-    }
-}
-
 pub fn main() -> Result<()> {
     let config = Config::load()?;
     let index_path = std::env::var_os("OMAFIND_INDEX")
@@ -343,9 +331,8 @@ impl Coordinator {
                     }
                 }
                 Msg::SetPower(power) => {
-                    {
-                        let mut state = self.shared.state.lock().unwrap();
-                        change_config(&mut state.config, |c| c.power = power.clone());
+                    if self.change_config(|c| c.power = power.clone())? {
+                        self.crawl_all()?;
                     }
                     self.apply_gate();
                     self.send_status()?;
@@ -430,7 +417,31 @@ impl Coordinator {
         }
     }
 
+    /// Returns whether the queue needs a fresh crawl for changed exclusions.
+    fn change_config(&mut self, change: impl Fn(&mut Config)) -> Result<bool> {
+        let mut state = self.shared.state.lock().unwrap();
+        let config = match Config::change(&change) {
+            Ok(config) => config,
+            Err(error) => {
+                crate::log!("can't update config: {error:#}");
+                change(&mut state.config);
+                return Ok(false);
+            }
+        };
+        let changed = state.config.index.exclude != config.index.exclude;
+        state.config = config;
+        drop(state);
+
+        // Even a paused worker holds a batch of paths and row IDs. Let it finish before the crawl removes those rows.
+        if changed && let Some(worker) = &mut self.worker {
+            let _ = worker.stdin.write_all(b"quit\n");
+            worker.child.wait()?;
+        }
+        Ok(changed)
+    }
+
     fn set_roots(&mut self, folders: Vec<PathBuf>, code: Vec<PathBuf>) -> Result<()> {
+        self.change_config(|c| c.set_folders(&folders, &code))?;
         let mut roots: Vec<Root> = folders
             .into_iter()
             .map(|path| Root { path, code: false })
@@ -438,16 +449,6 @@ impl Coordinator {
         roots.extend(code.into_iter().map(|path| Root { path, code: true }));
         {
             let mut state = self.shared.state.lock().unwrap();
-            let paths = |code: bool| -> Vec<PathBuf> {
-                roots
-                    .iter()
-                    .filter(|r| r.code == code)
-                    .map(|r| r.path.clone())
-                    .collect()
-            };
-            change_config(&mut state.config, |c| {
-                c.set_folders(&paths(false), &paths(true));
-            });
             // Roots that went away take their files with them.
             for store in [&self.store, &self.code_store] {
                 for (path, _) in store.roots()? {
