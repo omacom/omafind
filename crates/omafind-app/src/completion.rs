@@ -67,12 +67,8 @@ pub fn complete(
     if text[cursor..].starts_with(|c: char| !c.is_whitespace()) {
         return None;
     }
-    let start = text[..cursor]
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_whitespace())
-        .map_or(0, |(i, c)| i + c.len_utf8());
-    let word = &text[start..cursor];
+    let word = text[..cursor].rsplit(char::is_whitespace).next()?;
+    let start = cursor - word.len();
     if word.is_empty() || taken.iter().any(|r| r.start < cursor && start < r.end) {
         return None;
     }
